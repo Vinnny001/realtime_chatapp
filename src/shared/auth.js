@@ -5,6 +5,18 @@ import { config } from './config.js';
  * Returns the user id stored in the token, or null when the token is invalid/expired, or a
  * "pending" token (email not confirmed yet: such accounts can't chat or call).
  */
+/**
+ * Why a token doesn't work by itself: 'expired' (too old) or 'invalid'. (Null when it does.)
+ */
+export function tokenProblem(token) {
+  try {
+    jwt.verify(token, config.jwtSecret);
+    return null;
+  } catch (err) {
+    return err?.name === 'TokenExpiredError' ? 'expired' : 'invalid';
+  }
+}
+
 export function verifyToken(token) {
   try {
     const payload = jwt.verify(token, config.jwtSecret);

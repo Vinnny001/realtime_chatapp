@@ -4,7 +4,7 @@ import {
   Conversation,
   EVENTS,
   INTERNAL_EVENTS_PATH,
-  authenticate,
+  check,
   config,
   connectMongo,
   initPush,
@@ -55,8 +55,8 @@ const io = new Server(server, {
 io.use(async (socket, next) => {
   try {
     // Disabled accounts and signed-out devices are turned away.
-    const session = await authenticate(socket.handshake.auth?.token);
-    if (!session) return next(new Error('unauthorized'));
+    const { session, reason } = await check(socket.handshake.auth?.token);
+    if (!session) return next(Object.assign(new Error('unauthorized'), { data: { reason } }));
     socket.data.userId = session.userId;
     socket.data.deviceId = session.deviceId;
     next();
