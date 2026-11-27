@@ -48,6 +48,8 @@ const sendSchema = z
       .optional(),
     mentions: z.array(objectId).max(512).optional(), // encrypted messages say whom they mention
     pollMeta: z.object({ count: z.number().int().min(2).max(12), multiple: z.boolean().optional() }).optional(),
+    // A photo/video/file taking its place in the chat now; its file follows (message:complete).
+    uploading: z.boolean().optional(),
     poll: z
       .object({
         question: z.string().trim().min(1, 'Ask a question').max(300),
@@ -62,7 +64,13 @@ const sendSchema = z
   // ciphertext). View-once keeps its file address here: the server hands it out once.
   .refine((d) => !d.e2ee || (d.type === 'text' && !d.text && (!d.media || d.viewOnce)), 'Invalid encrypted message')
   .refine((d) => !d.pollMeta || !!d.e2ee, 'Invalid poll')
-  .refine((d) => !d.viewOnce || d.type === 'image' || d.type === 'video' || (d.e2ee && d.media), 'Only photos and videos can be view once');
+  .refine((d) => !d.viewOnce || d.type === 'image' || d.type === 'video' || (d.e2ee && d.media), 'Only photos and videos can be view once')
+  .refine((d) => !d.uploading || (!!d.e2ee && !d.viewOnce), 'Invalid message');
+
+const ciphertextSchema = z.object({ ciphertext: z.string().min(16).max(400_000).regex(/^[A-Za-z0-9+/=]+$/), epoch: z.number().int().min(0) });
+const completeSchema = z.object({ messageId: objectId, e2ee: ciphertextSchema });
+// How long a message may wait for its file (a big video on a slow connection, retried later).
+const UPLOAD_WINDOW_MS = 7 * 24 * 3600 * 1000;
 
 const editSchema = z
   .object({
@@ -117,6 +125,7 @@ export function registerMessageHandlers({ io, socket, userId, on }) {
       clientId: data.clientId,
       // They blocked me: it stays one tick on my side and never reaches them (as on WhatsApp).
       hiddenFrom: block.blockedMe ? [block.peerId] : [],
+      uploading: !!data.uploading,
     });
 
     socket.join(rooms.conv(conversation._id));
@@ -129,6 +138,33 @@ export function registerMessageHandlers({ io, socket, userId, on }) {
     return { message: serializeMessage(message, userId) };
   });
 
+  /**
+   * The file of a message sent with `uploading` has finished uploading: its full encrypted content
+   * (now with the file's address and key) replaces the placeholder, in the same place in the
+   * chat. Not an edit: nobody is told it changed. Only its sender, only once.
+   */
+  on('message:complete', completeSchema, async ({ messageId, e2ee }) => {
+    const { message, conversation } = await loadMessage(messageId);
+    if (!sameId(message.sender, userId)) throw new SocketError('Message not found');
+    if (message.deletedForEveryone) throw new SocketError('This message was deleted');
+    if (!message.uploading) {
+      // Done already (sent again after a reconnect): the same content is fine, anything else isn't.
+      if (message.e2ee?.ciphertext === e2ee.ciphertext) return { message: { id: messageId } };
+      throw new SocketError('This message was already sent');
+    }
+    if (Date.now() - message.createdAt > UPLOAD_WINDOW_MS) throw new SocketError('This message waited too long for its file. Send it again.');
+    const device = socket.data.deviceId;
+    const updated = await Message.findOneAndUpdate(
+      { _id: messageId, uploading: true },
+      { $set: { e2ee: { ...e2ee, device } }, $unset: { uploading: 1 } },
+      { new: true }
+    );
+    if (!updated) return { message: { id: messageId } }; // (completed in parallel)
+    const patch = { id: messageId, conversationId: String(conversation._id), e2ee: { ...e2ee, device }, uploading: false };
+    toMembers(io, conversation).emit(EVENTS.MESSAGE_UPDATED, patch);
+    return { message: patch };
+  });
+
   on('message:edit', editSchema, async ({ messageId, text, e2ee }) => {
     const { message, conversation } = await loadMessage(messageId);
     if (!sameId(message.sender, userId) || message.deletedForEveryone || message.type === 'system') {
@@ -137,6 +173,7 @@ export function registerMessageHandlers({ io, socket, userId, on }) {
     if (Date.now() - message.createdAt > EDIT_WINDOW_MS) {
       throw new SocketError('Messages can only be edited within 24 hours');
     }
+    if (message.uploading) throw new SocketError('Wait until it has finished sending, then edit it');
     // An encrypted message is edited with a new ciphertext (and a plain one only with text).
     if (!message.e2ee?.ciphertext) throw new SocketError('Messages sent before encryption can’t be edited');
     if (!e2ee) throw new SocketError('Update ChatApp to edit this message');
